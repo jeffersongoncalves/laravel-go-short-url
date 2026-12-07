@@ -2,6 +2,10 @@
 
 # Laravel Go Short URL
 
+[![Release](https://img.shields.io/github/v/release/jeffersongoncalves/laravel-go-short-url?style=flat-square)](https://github.com/jeffersongoncalves/laravel-go-short-url/releases)
+[![Tests](https://img.shields.io/github/actions/workflow/status/jeffersongoncalves/laravel-go-short-url/tests.yml?branch=main&label=tests&style=flat-square)](https://github.com/jeffersongoncalves/laravel-go-short-url/actions/workflows/tests.yml)
+[![License](https://img.shields.io/github/license/jeffersongoncalves/laravel-go-short-url?style=flat-square)](LICENSE.md)
+
 Short URLs for [Laravel for Go](https://go.laravel.com): random or custom keys, expiry with an optional fallback redirect, visit limits, single-use links, UTM tags and query forwarding. Every redirect records the visit in the background: hashed and anonymized IP, unique and bot visits, device, browser, OS, referer type, language, UTM tags and geo from CDN headers (via [laravel-go-visitor-fingerprint](https://github.com/jeffersongoncalves/laravel-go-visitor-fingerprint)).
 
 Go port of [jeffersongoncalves/laravel-short-url](https://github.com/jeffersongoncalves/laravel-short-url).
