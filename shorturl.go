@@ -1,15 +1,19 @@
 // Package shorturl is short URLs for Laravel for Go: Create builds a link (random or custom key,
-// expiry, visit limit, single use, UTM tags); the package registers GET /<prefix>/{key}, which
-// redirects and records the visit in the background: hashed and anonymized IP, bot, device,
-// browser, OS, referer type, language, UTM tags and geo from CDN headers (all from
-// laravel-go-visitor-fingerprint). The short-url:prune command, scheduled daily, deletes visits
-// past the retention period.
+// expiry, visit limit, single use, UTM tags or a UTM template, folder, tags, pixels, custom
+// domain); the package registers GET /<prefix>/{key}, which redirects (through a pixel
+// interstitial when the link has pixels) and records the visit in the background: hashed and
+// anonymized IP, bot, device, browser, OS, referer type, language, UTM tags and geo from CDN
+// headers (all from laravel-go-visitor-fingerprint). Changes go to an audit log; Stats merges
+// daily aggregates with today's live visits; short-url:aggregate-and-prune, scheduled daily,
+// folds yesterday into daily stats and deletes visits past retention. Optional multi-tenancy
+// scopes data and enforces plan limits.
 package shorturl
 
 import (
 	"context"
 	"flag"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -53,11 +57,47 @@ type Config struct {
 	RetentionDays int
 	// HashSalt for visitor IPs: VISITOR_FINGERPRINT_HASH_SALT, falling back to APP_KEY.
 	HashSalt string
+
+	// DomainsEnabled (SHORT_URL_DOMAINS_ENABLED): the redirect resolves the request host against
+	// verified custom domains; a link only answers on its own domain (or the app's when it has
+	// none). Off by default.
+	DomainsEnabled bool
+	// MaxVerificationFailures (SHORT_URL_DOMAIN_MAX_FAILURES, default 10) failed DNS checks in a
+	// row disable a domain.
+	MaxVerificationFailures int
+	// AppHost is what a CNAME must point to (SHORT_URL_ROUTE_DOMAIN, else APP_URL's host);
+	// ServerIP (SHORT_URL_SERVER_IP) what an A record may equal.
+	AppHost, ServerIP string
+	// DNS answers domain verification lookups; nil = net.DefaultResolver.
+	DNS DNS
+
+	// Audit (SHORT_URL_AUDIT_ENABLED, default true) records link changes in short_url_audit_logs;
+	// User is the acting user id of a change.
+	Audit bool
+	User  func(ctx context.Context) *int64
+
+	// PixelProviders are the pixel kinds by key (default DefaultPixelProviders);
+	// PixelsRequireConsent (SHORT_URL_PIXELS_REQUIRE_CONSENT) asks before firing them. SiteName
+	// (SHORT_URL_SITE_NAME, else APP_NAME) titles the interstitial.
+	PixelProviders       map[string]PixelProvider
+	PixelsRequireConsent bool
+	SiteName             string
+
+	// Importers by driver name: csv and bitly (SHORT_URL_BITLY_ACCESS_TOKEN) by default.
+	Importers map[string]Importer
+
+	// Tenant is the current tenant id, ok false when none: nil = no tenancy. Tenant data is
+	// stamped with it and Scoped filters on it.
+	Tenant func(ctx context.Context) (int64, bool)
+	// PlanOf names a tenant's plan (default "default"); Plans are their limits.
+	PlanOf func(ctx context.Context, tenant int64) string
+	Plans  map[string]Plan
 }
 
 // DefaultConfig is the config without env vars.
 func DefaultConfig() Config {
-	return Config{KeyLength: 7, DefaultStatusCode: http.StatusFound, RetentionDays: 400,
+	return Config{KeyLength: 7, DefaultStatusCode: http.StatusFound, RetentionDays: 400, MaxVerificationFailures: 10,
+		Audit: true, PixelProviders: DefaultPixelProviders(), Importers: map[string]Importer{"csv": CSVImporter{}, "bitly": BitlyImporter{}},
 		Blacklist: []string{"admin", "api", "login", "logout", "register", "dashboard", "settings", "app", "www", "short-url"}}
 }
 
@@ -91,18 +131,33 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	cfg.DefaultStatusCode = env.Int("SHORT_URL_DEFAULT_STATUS_CODE", cfg.DefaultStatusCode)
 	cfg.RetentionDays = env.Int("SHORT_URL_VISIT_RETENTION_DAYS", cfg.RetentionDays)
 	cfg.HashSalt = env.String("VISITOR_FINGERPRINT_HASH_SALT", env.String("APP_KEY", ""))
+	cfg.DomainsEnabled = env.Bool("SHORT_URL_DOMAINS_ENABLED", false)
+	cfg.MaxVerificationFailures = env.Int("SHORT_URL_DOMAIN_MAX_FAILURES", cfg.MaxVerificationFailures)
+	cfg.AppHost = env.String("SHORT_URL_ROUTE_DOMAIN", "")
+	if u, err := url.Parse(env.String("APP_URL", "")); cfg.AppHost == "" && err == nil {
+		cfg.AppHost = u.Hostname()
+	}
+	cfg.ServerIP = env.String("SHORT_URL_SERVER_IP", "")
+	cfg.Audit = env.Bool("SHORT_URL_AUDIT_ENABLED", true)
+	cfg.PixelsRequireConsent = env.Bool("SHORT_URL_PIXELS_REQUIRE_CONSENT", false)
+	cfg.SiteName = env.String("SHORT_URL_SITE_NAME", env.String("APP_NAME", "Laravel"))
+	cfg.Importers["bitly"] = BitlyImporter{Token: env.String("SHORT_URL_BITLY_ACCESS_TOKEN", "")}
 	for _, c := range p.configure {
 		c(&cfg)
 	}
 	p.config = cfg
 	app.Services(p)
 	app.Migrations(Migrations...)
-	app.Commands(&PruneCommand{})
+	app.Commands(&PruneCommand{}, &AggregateAndPruneCommand{}, &VerifyDomainsCommand{}, &ImportCommand{})
+	app.Jobs(VerifyDomainJob{})
 	app.Schedule(func(_ context.Context, s *schedule.Schedule) {
-		s.Call("short-url:prune", func(ctx context.Context) error {
+		s.Call("short-url:aggregate-and-prune", func(ctx context.Context) error {
+			if _, err := AggregateDay(ctx, now(ctx).AddDate(0, 0, -1)); err != nil {
+				return err
+			}
 			_, err := Prune(ctx, false)
 			return err
-		}).Daily()
+		}).DailyAt("02:00")
 	})
 	app.Bare(func(route *routing.Router, _ *config.Config) {
 		route.Get(path(cfg.Prefix, "{key}"), p.Redirect).Name("short-url.redirect")
@@ -124,9 +179,13 @@ func now(ctx context.Context) time.Time { return date.Now(ctx).UTC() }
 
 // ShortURL is a link.
 type ShortURL struct {
-	ID                      int64
-	UUID                    string
-	UserID                  *int64
+	ID       int64
+	UUID     string
+	TenantID *int64
+	UserID   *int64
+	FolderID *int64
+	// CustomDomainID is 0 for a link on the app's own host.
+	CustomDomainID          int64
 	URLKey                  string
 	DestinationURL          string
 	Title                   *string
@@ -162,6 +221,7 @@ func (ShortURL) TableName() string { return "short_url_urls" }
 type Visit struct {
 	ID                     int64
 	ShortURLID             int64 `db:"short_url_id"`
+	TenantID               *int64
 	VisitedAt              time.Time
 	IPHash                 *string `db:"ip_hash"`
 	IPAnonymized           *string `db:"ip_anonymized"`
@@ -201,9 +261,15 @@ func Find(ctx context.Context, key string) (ShortURL, bool, error) {
 	return link, err == nil, err
 }
 
-// URL is the public link: APP_URL + prefix + key.
+// URL is the public link: APP_URL (or https:// + its custom domain) + prefix + key.
 func (l ShortURL) URL(ctx context.Context) string {
-	return urls.To(ctx, path(From(ctx).config.Prefix, l.URLKey))
+	p := path(From(ctx).config.Prefix, l.URLKey)
+	if l.CustomDomainID != 0 {
+		if d, err := model.Find[CustomDomain](ctx, l.CustomDomainID); err == nil {
+			return "https://" + d.Domain + p
+		}
+	}
+	return urls.To(ctx, p)
 }
 
 // IsExpired reports a link past its expiry.
@@ -296,6 +362,13 @@ type Link struct {
 	WithoutTracking bool
 	// WithoutIPAddress records visits without IP hash/anonymized IP, so no unique counting.
 	WithoutIPAddress bool
+	// UTMTemplateID fills the UTM tags not set in UTM from a saved template.
+	UTMTemplateID *int64
+	FolderID      *int64
+	// CustomDomainID nil = the tenant's default domain, if any; a pointer to 0 = the app's host.
+	CustomDomainID *int64
+	TagIDs         []int64
+	PixelIDs       []int64
 }
 
 func optional(s string) *string {
@@ -322,9 +395,9 @@ func (p *Package) blacklisted(key string) bool {
 	return slices.ContainsFunc(p.config.Blacklist, func(word string) bool { return strings.EqualFold(word, key) })
 }
 
-func (p *Package) generateKey(ctx context.Context) (string, error) {
+func (p *Package) generateKey(ctx context.Context, length int) (string, error) {
 	for range maxKeyAttempts {
-		key := str.Random(p.config.KeyLength)
+		key := str.Random(length)
 		if p.blacklisted(key) {
 			continue
 		}
@@ -344,15 +417,31 @@ func Create(ctx context.Context, l Link) (ShortURL, error) {
 	invalid := func(format string, args ...any) (ShortURL, error) {
 		return ShortURL{}, web.Errorf(http.StatusUnprocessableEntity, format, args...)
 	}
-	if u, err := url.Parse(l.Destination); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if !validDestination(l.Destination) {
 		return invalid("The destination must be an http(s) URL: %s", l.Destination)
 	}
-	status := cmpOr(l.StatusCode, p.config.DefaultStatusCode)
+	if err := AssertCanCreateLink(ctx); err != nil {
+		return ShortURL{}, err
+	}
+	defaultStatus, err := settingInt(ctx, "redirect.default_status_code", p.config.DefaultStatusCode)
+	if err != nil {
+		return ShortURL{}, err
+	}
+	status := cmpOr(l.StatusCode, defaultStatus)
 	if !slices.Contains([]int{301, 302, 307, 308}, status) {
 		return invalid("Invalid redirect status code %d", status)
 	}
+	tags := map[string]string{}
+	if l.UTMTemplateID != nil {
+		t, err := model.Find[UTMTemplate](ctx, *l.UTMTemplateID)
+		if err != nil && !db.IsNotFound(err) {
+			return ShortURL{}, err
+		}
+		maps.Copy(tags, t.UTM())
+	}
+	maps.Copy(tags, l.UTM)
 	utm := make([]*string, len(UTMKeys))
-	for key, value := range l.UTM {
+	for key, value := range tags {
 		i := slices.Index(UTMKeys, key)
 		if i < 0 {
 			return invalid("Unknown UTM tag %s", key)
@@ -364,10 +453,21 @@ func Create(ctx context.Context, l Link) (ShortURL, error) {
 			return invalid("The %s UTM tag is required", required)
 		}
 	}
+	domainID := int64(0)
+	if l.CustomDomainID != nil {
+		domainID = *l.CustomDomainID
+	} else if d, ok, err := DefaultDomain(ctx); err != nil {
+		return ShortURL{}, err
+	} else if ok {
+		domainID = d.ID
+	}
 	key := l.Key
 	if key == "" {
-		var err error
-		if key, err = p.generateKey(ctx); err != nil {
+		length, err := settingInt(ctx, "key.length", p.config.KeyLength)
+		if err != nil {
+			return ShortURL{}, err
+		}
+		if key, err = p.generateKey(ctx, min(max(length, 4), 32)); err != nil {
 			return ShortURL{}, err
 		}
 	} else {
@@ -382,7 +482,7 @@ func Create(ctx context.Context, l Link) (ShortURL, error) {
 			return invalid("The key %s is taken", key)
 		}
 	}
-	link := ShortURL{UUID: str.UUID(), UserID: l.UserID, URLKey: key, DestinationURL: l.Destination,
+	link := ShortURL{UUID: str.UUID(), TenantID: tenantPtr(ctx), FolderID: l.FolderID, CustomDomainID: domainID, UserID: l.UserID, URLKey: key, DestinationURL: l.Destination,
 		Title: optional(l.Title), Notes: optional(l.Notes), IsEnabled: !l.Disabled, RedirectStatusCode: status,
 		SingleUse: l.SingleUse, ForwardQueryParams: !l.NoForwardQuery, StripUTMFromDestination: l.StripUTM,
 		MaxVisits: l.MaxVisits, ExpiresAt: l.ExpiresAt, ExpirationRedirectURL: optional(l.ExpirationRedirectURL),
@@ -392,7 +492,21 @@ func Create(ctx context.Context, l Link) (ShortURL, error) {
 		at := link.ExpiresAt.UTC()
 		link.ExpiresAt = &at
 	}
-	return link, model.Create(ctx, &link)
+	if err := model.Create(ctx, &link); err != nil {
+		return link, err
+	}
+	if err := SyncTags(ctx, link.ID, l.TagIDs); err != nil {
+		return link, err
+	}
+	if err := SyncPixels(ctx, link.ID, l.PixelIDs); err != nil {
+		return link, err
+	}
+	return link, audit(ctx, link.ID, "created", nil, link.attributes())
+}
+
+func validDestination(dest string) bool {
+	u, err := url.Parse(dest)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
 func cmpOr(v, fallback int) int {
@@ -405,6 +519,7 @@ func cmpOr(v, fallback int) int {
 // hit is what the redirect hands to the background tracker.
 type hit struct {
 	linkID         int64
+	tenantID       *int64
 	trackIP        bool
 	ip, userAgent  string
 	referer        string
@@ -423,6 +538,15 @@ func (p *Package) Redirect(r *web.Request) *web.Response {
 	}
 	if !found || !link.IsActive() {
 		return web.Abort(http.StatusNotFound)
+	}
+	if p.config.DomainsEnabled {
+		d, ok, err := DomainForHost(r, r.Hostname())
+		if err != nil {
+			return web.Fail(err)
+		}
+		if want := map[bool]int64{true: d.ID}[ok]; link.CustomDomainID != want {
+			return web.Abort(http.StatusNotFound)
+		}
 	}
 	if link.IsExpired(r) {
 		if link.ExpirationRedirectURL != nil {
@@ -443,12 +567,20 @@ func (p *Package) Redirect(r *web.Request) *web.Response {
 	}
 	query := r.URL.RawQuery
 	if link.TrackVisits {
-		h := hit{linkID: link.ID, trackIP: link.TrackIPAddress, ip: r.IP(), userAgent: r.Header.Get("User-Agent"),
+		h := hit{linkID: link.ID, tenantID: link.TenantID, trackIP: link.TrackIPAddress, ip: r.IP(), userAgent: r.Header.Get("User-Agent"),
 			referer: r.Header.Get("Referer"), acceptLanguage: r.Header.Get("Accept-Language"), host: r.Hostname(),
 			query: query, geo: vf.GeoFromHeaders(r.Header)}
 		r.Background(func(ctx context.Context) error { return p.track(ctx, h) })
 	}
-	res := web.Redirect(link.FinalURL(query))
+	target := link.FinalURL(query)
+	scripts, err := p.pixelScripts(r, link)
+	if err != nil {
+		return web.Fail(err)
+	}
+	if len(scripts) > 0 {
+		return p.renderInterstitial(target, scripts)
+	}
+	res := web.Redirect(target)
 	res.Status = link.RedirectStatusCode
 	return res
 }
@@ -456,7 +588,7 @@ func (p *Package) Redirect(r *web.Request) *web.Response {
 func (p *Package) track(ctx context.Context, h hit) error {
 	bot := vf.IsBot(h.userAgent)
 	agent := vf.ParseUserAgent(h.userAgent)
-	visit := Visit{ShortURLID: h.linkID, VisitedAt: now(ctx), IsBot: bot,
+	visit := Visit{ShortURLID: h.linkID, TenantID: h.tenantID, VisitedAt: now(ctx), IsBot: bot,
 		DeviceType: optional(vf.DeviceType(h.userAgent)), Browser: optional(agent.Browser),
 		BrowserVersion: optional(agent.BrowserVersion), OperatingSystem: optional(agent.OperatingSystem),
 		OperatingSystemVersion: optional(agent.OperatingSystemVersion), Country: optional(h.geo.Country),
@@ -543,7 +675,7 @@ func (c *PruneCommand) Run(ctx context.Context, out *console.Console) error {
 	return nil
 }
 
-// Migrations creates short_url_urls and short_url_visits; Register adds them.
+// Migrations creates the short_url_* tables; Register adds them.
 var Migrations = []db.Migration{{Name: "2026_12_07_600000_create_short_url_tables", Run: func(ctx context.Context) error {
 	err := schema.Create(ctx, "short_url_urls", func(t *schema.Blueprint) {
 		t.ID()
@@ -598,4 +730,4 @@ var Migrations = []db.Migration{{Name: "2026_12_07_600000_create_short_url_table
 		t.Boolean("is_unique").Default(false)
 		t.Timestamps()
 	})
-}}}
+}}, manageMigration}
